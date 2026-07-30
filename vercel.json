@@ -5,6 +5,8 @@
     }
   },
   "rewrites": [
+    { "source": "/run.jsonl", "destination": "/api/index" },
     { "source": "/(.*)", "destination": "/api/index" }
   ]
 }
+

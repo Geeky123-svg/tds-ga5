@@ -5,8 +5,8 @@ Designed to run as a Vercel Python serverless function (webhook mode).
 Env vars required (set in Vercel project settings):
   BOT_TOKEN                Telegram bot token from BotFather
   GEMINI_API_KEY            Google AI Studio / Gemini API key
-  GEMINI_MODEL              e.g. "gemini-2.5-pro" (default set below)
-  BASE_URL                  e.g. "https://your-project.vercel.app"
+  GEMINI_MODEL              e.g. "gemini-2.5-flash" (default set below)
+  BASE_URL                  e.g. "https://tds-ga5-fawn.vercel.app"
   BLOB_READ_WRITE_TOKEN     auto-set by Vercel when you attach a Blob store
   WEBHOOK_SECRET            any random string, used to verify Telegram calls
 """
@@ -21,6 +21,7 @@ import traceback
 
 import requests
 from fastapi import FastAPI, Request
+from fastapi.responses import PlainTextResponse
 
 import google.generativeai as genai
 from google.generativeai.types import content_types
@@ -29,17 +30,20 @@ app = FastAPI()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-pro")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 BLOB_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "")
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-WALL_CLOCK_BUDGET_SECONDS = 200  # stay well under Telegram grader's ~300s timeout
-MAX_AGENT_STEPS = 10
+WALL_CLOCK_BUDGET_SECONDS = 35  # Stay under Vercel serverless 60s timeout
+MAX_AGENT_STEPS = 5
 LOG_BLOB_PATH = "databot/run.jsonl"
 HISTORY_BLOB_PREFIX = "databot/history"
+
+# In-memory store fallback for static log if Blob is missing/failing
+MEMORY_LOGS = []
 
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
@@ -92,6 +96,8 @@ Rules:
 
 def blob_put(pathname: str, content: str, content_type: str = "application/json") -> str:
     """Upload/overwrite a blob and return its public URL."""
+    if not BLOB_TOKEN:
+        return ""
     resp = requests.put(
         f"https://blob.vercel-storage.com/{pathname}",
         headers={
@@ -101,14 +107,16 @@ def blob_put(pathname: str, content: str, content_type: str = "application/json"
             "x-allow-overwrite": "1",
         },
         data=content.encode("utf-8"),
-        timeout=20,
+        timeout=10,
     )
     resp.raise_for_status()
     return resp.json()["url"]
 
 
 def blob_get(url: str) -> str:
-    resp = requests.get(url, timeout=20)
+    if not url:
+        return ""
+    resp = requests.get(url, timeout=10)
     if resp.status_code == 404:
         return ""
     resp.raise_for_status()
@@ -116,15 +124,14 @@ def blob_get(url: str) -> str:
 
 
 def blob_find_url(pathname: str) -> str:
-    """Look up an existing blob's public URL by exact pathname via the Blob list API.
-    Necessary because each serverless invocation is a fresh process — nothing can be
-    cached in memory between requests."""
+    if not BLOB_TOKEN:
+        return ""
     try:
         resp = requests.get(
             "https://blob.vercel-storage.com",
             params={"prefix": pathname, "limit": "10"},
             headers={"authorization": f"Bearer {BLOB_TOKEN}"},
-            timeout=15,
+            timeout=8,
         )
         if resp.status_code != 200:
             return ""
@@ -137,7 +144,10 @@ def blob_find_url(pathname: str) -> str:
 
 
 def append_log(entry: dict):
-    """Append one JSON line to the public run log stored in Vercel Blob."""
+    """Append one JSON line to memory logs and attempt Vercel Blob backup."""
+    MEMORY_LOGS.append(entry)
+    if not BLOB_TOKEN:
+        return None
     try:
         existing_url = blob_find_url(LOG_BLOB_PATH)
         existing = blob_get(existing_url) if existing_url else ""
@@ -150,6 +160,8 @@ def append_log(entry: dict):
 
 
 def load_history(chat_id: int) -> list:
+    if not BLOB_TOKEN:
+        return []
     key = f"{HISTORY_BLOB_PREFIX}/{chat_id}.json"
     url = blob_find_url(key)
     if not url:
@@ -162,9 +174,11 @@ def load_history(chat_id: int) -> list:
 
 
 def save_history(chat_id: int, history: list):
+    if not BLOB_TOKEN:
+        return
     key = f"{HISTORY_BLOB_PREFIX}/{chat_id}.json"
     try:
-        blob_put(key, json.dumps(history[-20:]), content_type="application/json")
+        blob_put(key, json.dumps(history[-10:]), content_type="application/json")
     except Exception:
         traceback.print_exc()
 
@@ -181,7 +195,7 @@ def run_python(code: str, namespace: dict) -> str:
     except Exception:
         buf.write("\n[ERROR]\n" + traceback.format_exc())
     out = buf.getvalue()
-    return out[-8000:]  # cap so we don't blow the context window
+    return out[-4000:]  # cap output length
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +222,6 @@ def extract_json(text: str) -> dict:
                     return json.loads(candidate)
                 except Exception:
                     continue
-    # last resort: wrap whatever we got
     return {"answer": text}
 
 
@@ -267,7 +280,6 @@ def run_agent(chat_id: int, user_text: str, log_entries: list) -> dict:
             log_entries.append({"step": step, "tool_output": output})
 
             if over_budget:
-                # don't keep looping tools once we're out of budget
                 final_text = "\n".join(text_parts) or output
                 break
 
@@ -298,7 +310,6 @@ def run_agent(chat_id: int, user_text: str, log_entries: list) -> dict:
     if "answer" not in parsed:
         parsed = {"answer": parsed}
 
-    # persist a trimmed history for next turn
     history.append({"role": "user", "text": user_text})
     history.append({"role": "model", "text": final_text})
     save_history(chat_id, history)
@@ -311,11 +322,14 @@ def run_agent(chat_id: int, user_text: str, log_entries: list) -> dict:
 # ---------------------------------------------------------------------------
 
 def send_telegram_message(chat_id: int, text: str):
+    if not BOT_TOKEN:
+        print("[send_telegram_message] BOT_TOKEN is empty!")
+        return None
     try:
         resp = requests.post(
             f"{TELEGRAM_API}/sendMessage",
             json={"chat_id": chat_id, "text": text},
-            timeout=20,
+            timeout=10,
         )
         if resp.status_code != 200:
             print(f"[send_telegram_message] FAILED status={resp.status_code} body={resp.text}")
@@ -338,6 +352,13 @@ def health():
 @app.get("/api/index")
 def health_root():
     return {"ok": True, "time": time.time()}
+
+
+@app.get("/run.jsonl")
+@app.get("/api/run.jsonl")
+def get_logs():
+    lines = [json.dumps(entry, default=str) for entry in MEMORY_LOGS]
+    return PlainTextResponse("\n".join(lines), media_type="application/jsonl")
 
 
 @app.post("/api/index")
@@ -363,21 +384,19 @@ async def webhook(request: Request):
         log_entries.append({"fatal_error": traceback.format_exc()})
         result = {"answer": "internal error"}
 
-    # Always print the trace to stdout — Vercel captures this regardless of whether
-    # the Blob log write below succeeds, so debugging still works if Blob is misconfigured.
     print(f"[trace] chat_id={chat_id} question={user_text!r}")
     for entry in log_entries:
         print(json.dumps(entry, default=str)[:2000])
 
-    log_url = append_log({"chat_id": chat_id, "question": user_text, "trace": log_entries}) or (
-        f"{BASE_URL}/api/log"
-    )
+    fallback_log_url = f"{BASE_URL}/run.jsonl" if BASE_URL else "https://tds-ga5-fawn.vercel.app/run.jsonl"
+    log_url = append_log({"chat_id": chat_id, "question": user_text, "trace": log_entries}) or fallback_log_url
 
     result["log_url"] = log_url
     reply_text = json.dumps(result)
     send_telegram_message(chat_id, reply_text)
 
     return {"ok": True}
+
 
 @app.get("/api/test")
 def test():

@@ -378,3 +378,12 @@ async def webhook(request: Request):
     send_telegram_message(chat_id, reply_text)
 
     return {"ok": True}
+
+@app.get("/api/test")
+def test():
+    try:
+        model = genai.GenerativeModel(GEMINI_MODEL)
+        r = model.generate_content("Reply with Hello")
+        return {"ok": True, "text": r.text}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}

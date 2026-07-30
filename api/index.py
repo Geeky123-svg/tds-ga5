@@ -311,11 +311,19 @@ def run_agent(chat_id: int, user_text: str, log_entries: list) -> dict:
 # ---------------------------------------------------------------------------
 
 def send_telegram_message(chat_id: int, text: str):
-    requests.post(
-        f"{TELEGRAM_API}/sendMessage",
-        json={"chat_id": chat_id, "text": text},
-        timeout=20,
-    )
+    try:
+        resp = requests.post(
+            f"{TELEGRAM_API}/sendMessage",
+            json={"chat_id": chat_id, "text": text},
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            print(f"[send_telegram_message] FAILED status={resp.status_code} body={resp.text}")
+        return resp
+    except Exception:
+        print("[send_telegram_message] EXCEPTION:")
+        traceback.print_exc()
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +362,12 @@ async def webhook(request: Request):
     except Exception:
         log_entries.append({"fatal_error": traceback.format_exc()})
         result = {"answer": "internal error"}
+
+    # Always print the trace to stdout — Vercel captures this regardless of whether
+    # the Blob log write below succeeds, so debugging still works if Blob is misconfigured.
+    print(f"[trace] chat_id={chat_id} question={user_text!r}")
+    for entry in log_entries:
+        print(json.dumps(entry, default=str)[:2000])
 
     log_url = append_log({"chat_id": chat_id, "question": user_text, "trace": log_entries}) or (
         f"{BASE_URL}/api/log"
